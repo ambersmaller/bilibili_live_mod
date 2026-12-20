@@ -331,7 +331,7 @@ class LlmChatService:
             return text, at_flag
 
 
-@register("astrbot_plugin_bilibili_live_mod", "ambersmaller", "B站回复机器人", "3.3.1")
+@register("astrbot_plugin_bilibili_live_mod", "ambersmaller", "B站回复机器人", "3.3.2")
 class BilibiliLive(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

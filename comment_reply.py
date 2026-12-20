@@ -323,7 +323,7 @@ class BiliCommentClient:
         reply_type: str = "1",
         at_map: dict[str, int] | None = None,
     ) -> tuple[bool, bool, bool]:
-        """发布一条视频评论回复（POST reply/add，仅需Cookie+CSRF，无需wbi）。
+        """发布一条视频评论回复（POST reply/add，需Cookie+CSRF+WBI签名）。
         返回（发送成功, at验证通过, 是否触发风控）；无 at_map 时第二返回值恒 True。
         第三返回值供 manager 暂停发送队列：命中频率/风控类错误码时为 True。
 
@@ -347,6 +347,13 @@ class BiliCommentClient:
         }
         if at_map:
             data["at_name_to_mid"] = json.dumps(at_map, ensure_ascii=False)
+        # 2026-11 起未签名的 reply/add 仍返回 code=0，但评论被标记仅自己可见(state=17)
+        if await self._ensure_mixin_key():
+            data = self._wbi_sign(data)
+        else:
+            logger.warning(
+                f"[{self.label}] wbi密钥获取失败，reply/add无签名发送，评论可能仅自己可见"
+            )
         headers = {
             **self._headers(),
             "Origin": "https://www.bilibili.com",
