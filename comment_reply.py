@@ -16,6 +16,10 @@ v3.3.0 风控加固：判断顺序改为「本地归属(0请求) → 元数据�
 v3.4.0 可见性修复：reply/add 的 WBI 签名只覆盖 URL query（实际只签 wts）、
 表单对齐网页端（gaia_source/statistics/恒发 at_name_to_mid）；发后回查评论
 state，审核中或仅自己可见即暂停发送；同一视频下近似内容去重（防查重黑名单）。
+
+v3.5.0 表情支持：截断后丢弃末尾不成对的方括号片段，避免把B站方括号表情切成
+半个（残缺名不渲染、会以字面文本出现在公开评论里），清理后为空则跳过发送。
+表情白名单的注入与收敛在宿主侧 main.py，本模块不感知白名单、只管长度。
 """
 import asyncio
 import difflib
@@ -937,6 +941,19 @@ class CommentReplyManager:
             limit = self._max_length
         if len(text) > limit:
             text = text[:limit]
+        # 截断（或模型自身输出）可能留下半个方括号表情（如 "[点赞"、"[颂乐人偶_眯"），
+        # B站按字面精确查表，残缺名会原样显示成方括号文本，故丢弃末尾不成对的片段。
+        # 恒执行、不放在上面的 if 里：模型自己输出的残缺括号同样要清；
+        # 无括号时 rfind 双 -1、比较为假，零成本。
+        # 长表情（[颂乐人偶_眯眼笑] 含括号共10字）被切在中间的概率远高于 [笑]，尤需此保护
+        cut = text.rfind("[")
+        if cut > text.rfind("]"):
+            text = text[:cut].rstrip()
+            if not text:
+                # 上游的空值校验（本函数开头的 if not text）在截断之前，盖不住这里，
+                # 必须再判一次，否则会把空字符串入队并发出一条空评论
+                logger.debug(f"[{account}] 评论(id={nid})清理残缺表情后为空，跳过")
+                return "skipped"
         # AI复读评论原文会被B站判为重复内容秒删（reply/add仍返回成功），直接跳过；
         # at前缀不参与比较（否则@前缀会让复读判定永久失效）
         normalized_content = " ".join(content.split())
