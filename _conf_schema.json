@@ -262,8 +262,8 @@
       "max_length": {
         "description": "单条评论回复最大长度（字）",
         "type": "int",
-        "default": 120,
-        "hint": "超出截断，建议保持100字左右。"
+        "default": 40,
+        "hint": "超出截断。长评更容易被B站自动审核判为仅自己可见，建议20~40字。"
       },
       "max_reply_depth": {
         "description": "楼中楼对话最大回复深度（轮数）",

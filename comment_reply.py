@@ -12,8 +12,13 @@ v3.0.0 新增：X账号『仅回复自己视频』过滤（owner/staff 判定）
 v3.3.0 风控加固：判断顺序改为「本地归属(0请求) → 元数据」，
 已读游标按实际处理结果推进（defer 可补回、最多延后3次），元数据失败由负缓存
 与熔断拦截，发送命中风控码即暂停队列，并支持洪峰期自适应拉长轮询间隔。
+
+v3.4.0 可见性修复：reply/add 的 WBI 签名只覆盖 URL query（实际只签 wts）、
+表单对齐网页端（gaia_source/statistics/恒发 at_name_to_mid）；发后回查评论
+state，审核中或仅自己可见即暂停发送；同一视频下近似内容去重（防查重黑名单）。
 """
 import asyncio
+import difflib
 import hashlib
 import json
 import random
@@ -32,6 +37,8 @@ from .failure_guard import FailureGuard
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 REPLY_FEED_URL = "https://api.bilibili.com/x/msgfeed/reply"
 REPLY_ADD_URL = "https://api.bilibili.com/x/v2/reply/add"
+# 发后回查评论 state 用（楼中楼列表，同一登录态即可读，无需 wbi）
+REPLY_LIST_URL = "https://api.bilibili.com/x/v2/reply/reply"
 # at 目标昵称解析用接口（按序尝试，任一成功即用）：
 # - 空间详情（现行官方地址；旧地址 x/space/acc/info 已被B站废弃，稳定返回-799）
 SPACE_ACC_INFO_URL = "https://api.bilibili.com/x/space/wbi/acc/info"
@@ -56,6 +63,14 @@ REPLY_QUEUE_MAX = 100
 
 # 发送触发风控后的暂停时长（秒）：期内既不轮询也不发送，避免继续恶化
 SEND_RATE_LIMIT_PAUSE = 600
+
+# 发后回查评论可见性：B站一审通常几秒内出结果，短暂重试即停，不无限等
+REPLY_STATE_ATTEMPTS = 5
+REPLY_STATE_INTERVAL = 1.2
+
+# 查重黑名单防护：同一视频下与本账号近期已发回复的相似度上限、保留条数
+SIMILARITY_MAX = 0.75
+SIMILARITY_HISTORY = 10
 
 # 自适应轮询：出现延后/风控时按倍数放大间隔，倍数与绝对秒数双重封顶
 POLL_BACKOFF_FACTOR = 1.5
@@ -322,19 +337,25 @@ class BiliCommentClient:
         message: str,
         reply_type: str = "1",
         at_map: dict[str, int] | None = None,
-    ) -> tuple[bool, bool, bool]:
+        bvid: str = "",
+    ) -> tuple[bool, bool, bool, bool | None]:
         """发布一条视频评论回复（POST reply/add，需Cookie+CSRF+WBI签名）。
-        返回（发送成功, at验证通过, 是否触发风控）；无 at_map 时第二返回值恒 True。
-        第三返回值供 manager 暂停发送队列：命中频率/风控类错误码时为 True。
+        返回（发送成功, at验证通过, 是否触发风控, 是否公开可见）；无 at_map 时
+        第二返回值恒 True。第三返回值供 manager 暂停发送队列：命中频率/风控类
+        错误码时为 True。第四返回值 True 公开可见 / False 审核中或仅自己可见
+        (state=11/17) / None 无法判定；False 同样应暂停发送，None 不暂停。
 
-        at_map: {"昵称": mid}，非空时 POST 体携带 at_name_to_mid（JSON字符串），
+        WBI 签名只覆盖 URL query（reply/add 无 query 参数，故实际只签 wts），
+        表单体不参与签名——与B站网页端一致。签整个表单体反而与服务端校验对象不符。
+
+        at_map: {"昵称": mid}，POST 体恒携带 at_name_to_mid（无@时为 {}），
         且 message 文本中的 `@昵称 ` 须与映射键字面一致（纯文本@无效、不触发
         通知，已查证）。发送成功后校验响应 data.reply.content 的 at 映射 /
         members 是否含目标 mid；未生效返回 False（昵称变更/风控吞at，不重试）"""
         csrf = _parse_cookie_str(self._get_cookie()).get("bili_jct", "")
         if not csrf:
             logger.error(f"[{self.label}] 缺少bili_jct，无法发送评论回复")
-            return False, True, False
+            return False, True, False, None
         data = {
             "type": reply_type,
             "oid": oid,
@@ -342,14 +363,19 @@ class BiliCommentClient:
             "parent": parent,
             "message": message,
             "csrf": csrf,
-            "csrf_token": csrf,
             "plat": "1",
+            "gaia_source": "main_web",
+            "statistics": json.dumps(
+                {"appId": 100, "platform": 5}, separators=(",", ":")
+            ),
+            "at_name_to_mid": json.dumps(
+                at_map or {}, ensure_ascii=False, separators=(",", ":")
+            ),
         }
-        if at_map:
-            data["at_name_to_mid"] = json.dumps(at_map, ensure_ascii=False)
-        # 2026-11 起未签名的 reply/add 仍返回 code=0，但评论被标记仅自己可见(state=17)
+        # 未签名的 reply/add 仍返回 code=0，但评论被标记仅自己可见(state=17)
+        params = None
         if await self._ensure_mixin_key():
-            data = self._wbi_sign(data)
+            params = self._wbi_sign({})
         else:
             logger.warning(
                 f"[{self.label}] wbi密钥获取失败，reply/add无签名发送，评论可能仅自己可见"
@@ -357,18 +383,19 @@ class BiliCommentClient:
         headers = {
             **self._headers(),
             "Origin": "https://www.bilibili.com",
-            "Referer": f"https://www.bilibili.com/video/av{oid}/",
+            "Referer": f"https://www.bilibili.com/video/{bvid or f'av{oid}'}/",
         }
         try:
             async with self._session.post(
-                REPLY_ADD_URL, data=data, headers=headers
+                REPLY_ADD_URL, params=params, data=data, headers=headers
             ) as resp:
                 result = await resp.json()
         except Exception as e:
             logger.error(f"[{self.label}] 评论回复请求异常: {e}")
-            return False, True, False
+            return False, True, False, None
         code = result.get("code")
         if code == 0:
+            at_ok = True
             if at_map and not self._verify_at_result(result, at_map):
                 content = (
                     ((result.get("data") or {}).get("reply") or {}).get("content")
@@ -379,14 +406,21 @@ class BiliCommentClient:
                     f"at_name_to_mid={content.get('at_name_to_mid')}, "
                     f"members={[m.get('mid') for m in (content.get('members') or []) if isinstance(m, dict)]}"
                 )
-                return True, False, False
-            return True, True, False
+                at_ok = False
+            reply = (result.get("data") or {}).get("reply") or {}
+            rpid = str(reply.get("rpid_str") or reply.get("rpid") or "")
+            visible = (
+                await self._poll_reply_visible(oid, rpid, root, reply_type)
+                if rpid
+                else None
+            )
+            return True, at_ok, False, visible
         if code in RATE_LIMIT_CODES or code == 12015:
             logger.warning(
                 f"[{self.label}] 评论回复触发风控: code={code}, "
                 f"message={result.get('message')}，建议调大发送间隔"
             )
-            return False, True, True
+            return False, True, True, None
         elif code == -101:
             logger.error(f"[{self.label}] 评论回复失败: Cookie已失效(code=-101)，请重新获取")
         elif code == -111:
@@ -395,7 +429,71 @@ class BiliCommentClient:
             logger.warning(
                 f"[{self.label}] 评论回复失败: code={code}, message={result.get('message')}"
             )
-        return False, True, False
+        return False, True, False, None
+
+    async def _poll_reply_visible(
+        self, oid: str, rpid: str, root: str, reply_type: str = "1"
+    ) -> bool | None:
+        """发后回查评论是否公开可见。检出不可见时不重发也不删除——重发只会多
+        几条待审，删除还会触发查重黑名单。取不到 state 返回 None（无法判定）。"""
+        state = None
+        for attempt in range(REPLY_STATE_ATTEMPTS):
+            state = await self.fetch_reply_state(oid, rpid, root, reply_type)
+            if state not in (None, 11, 17):
+                break
+            if attempt < REPLY_STATE_ATTEMPTS - 1:
+                await asyncio.sleep(REPLY_STATE_INTERVAL)
+        if state is None:
+            return None
+        if state == 0:
+            return True
+        logger.warning(
+            f"[{self.label}] 评论(rpid={rpid})未公开可见: state={state}"
+            "（审核中或仅自己可见），不重发"
+        )
+        return False
+
+    async def fetch_reply_state(
+        self, oid: str, rpid: str, root: str, reply_type: str = "1"
+    ) -> int | None:
+        """读取单条评论的 state（0 正常，11/17 审核中或仅自己可见）。
+        用同一登录态读楼中楼列表：顶层评论取 data.root，回复在 data.replies
+        里按 rpid 匹配。请求失败或字段缺失返回 None，不当作不可见。"""
+        thread_root = root if root not in ("", "0") else rpid
+        try:
+            async with self._session.get(
+                REPLY_LIST_URL,
+                params={
+                    "oid": oid,
+                    "type": reply_type,
+                    "root": thread_root,
+                    "pn": "1",
+                    "ps": "20",
+                },
+                headers=self._headers(),
+            ) as resp:
+                result = await resp.json()
+        except Exception as e:
+            logger.debug(f"[{self.label}] 评论可见性回查请求异常: {e}")
+            return None
+        if result.get("code") != 0:
+            logger.debug(
+                f"[{self.label}] 评论可见性回查失败: code={result.get('code')}"
+            )
+            return None
+        data = result.get("data") or {}
+        node = data.get("root") or {}
+        if str(thread_root) != str(rpid):
+            node = next(
+                (
+                    r
+                    for r in (data.get("replies") or [])
+                    if str(r.get("rpid_str") or r.get("rpid") or "") == str(rpid)
+                ),
+                {},
+            )
+        state = node.get("state", (data.get("root") or {}).get("state"))
+        return state if isinstance(state, int) else None
 
     @staticmethod
     def _verify_at_result(result: dict, at_map: dict[str, int]) -> bool:
@@ -849,6 +947,14 @@ class CommentReplyManager:
                 f"[{account}] 评论(id={nid})的AI回复与评论原文重复（复读），跳过发送"
             )
             return "skipped"
+        # 查重黑名单：同一评论区发与本账号此前大致相同的内容会被判重复而隐藏，
+        # AI 同构文案尤其容易命中，故与近期已发回复做相似度拦截
+        if self._too_similar(oid, text):
+            logger.info(
+                f"[{account}] 评论(id={nid})的回复与本账号近期在该视频的回复过于相似，"
+                "跳过发送（防查重黑名单）"
+            )
+            return "skipped"
         # at拼装（仅at_flag为真且昵称已解析）：message在入队前完成拼装，
         # worker只做机械发送与验证；队列条目只扩展 at_map（不含位置信息）
         at_map = None
@@ -870,6 +976,10 @@ class CommentReplyManager:
                     "nickname": nickname,
                     "source_account": account,
                     "at_map": at_map,
+                    # Referer 用 bvid 更贴近网页端；取自已有的归属/元数据缓存，0 额外请求
+                    "bvid": str(
+                        (meta or {}).get("bvid") or (owner or {}).get("bvid") or ""
+                    ),
                 }
             )
         except asyncio.QueueFull:
@@ -964,19 +1074,32 @@ class CommentReplyManager:
                 continue
             req = await self._reply_queue.get()
             try:
-                ok, at_ok, throttled = await self._y_client.send_reply(
+                ok, at_ok, throttled, visible = await self._y_client.send_reply(
                     req["oid"],
                     req["root"],
                     req["parent"],
                     req["message"],
                     req["rtype"],
                     req.get("at_map"),
+                    req.get("bvid", ""),
                 )
+                if ok:
+                    self._record_recent_reply(req["oid"], req["message"])
                 if throttled:
                     # 账号级发送风控：立即暂停整个发送队列与轮询，否则会继续恶化
                     self._send_guard.record_failure()
                     self._alert(
                         f"评论发送触发风控，已暂停发送 {SEND_RATE_LIMIT_PAUSE} 秒"
+                    )
+                elif ok and visible is False:
+                    # 已发出但未公开（审核中/仅自己可见）：同样暂停，别继续往黑洞里发。
+                    # 不重发也不删除——重发只多几条待审，删除会触发查重黑名单
+                    self._send_guard.record_failure()
+                    self._alert(
+                        f"评论未公开可见（审核中或仅自己可见），已暂停发送 "
+                        f"{SEND_RATE_LIMIT_PAUSE} 秒。请勿重发；可到 "
+                        "https://www.bilibili.com/h5/comment/appeal 申诉"
+                        "（每24小时3次，无可申诉评论时不消耗次数）"
                     )
                 elif ok:
                     self._send_guard.record_success()
@@ -1045,6 +1168,25 @@ class CommentReplyManager:
             for old_root in list(counts)[:250]:
                 del counts[old_root]
         self._save_state()
+
+    def _record_recent_reply(self, oid: str, message: str):
+        """记录本账号在该视频下已发出的回复，供查重黑名单防护比对（跨重启持久化）"""
+        recent = self._state.setdefault("recent_replies", {})
+        items = recent.setdefault(oid, [])
+        items.append(message)
+        del items[:-SIMILARITY_HISTORY]
+        # 防状态无限膨胀：超限丢弃最早的一半（丢失仅使去重暂时失效，可接受）
+        if len(recent) > 200:
+            for old_oid in list(recent)[:100]:
+                del recent[old_oid]
+        self._save_state()
+
+    def _too_similar(self, oid: str, text: str) -> bool:
+        """与本账号在该视频下近期已发回复过于相似则判真（近似内容会被B站隐藏）"""
+        for old in (self._state.get("recent_replies") or {}).get(oid, []):
+            if difflib.SequenceMatcher(None, text, old).ratio() >= SIMILARITY_MAX:
+                return True
+        return False
 
     def _load_state(self) -> dict:
         try:
